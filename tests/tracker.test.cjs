@@ -89,6 +89,108 @@ async function openMonth(page,key){
   await page.click('#openOverallMonth');
 }
 
+const paytmTx=(reference,overrides={})=>({reference,date:'2026-12-02',amount:99.25,direction:'debit',kind:'payment',description:'Example merchant',category:'Food',originalTag:'Food',...overrides});
+const paytmPack=transactions=>({format:'paytm-transaction-pack',version:1,transactions});
+async function choosePaytm(page,transactions){
+  await page.click('[data-tab="entries"]');
+  await page.setInputFiles('#paytmImportFile',{name:'prepared-paytm.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(paytmPack(transactions)))});
+}
+
+test('Paytm import appends reviewed expenses, flags manual matches, excludes credits and skips repeat references',async()=>{
+  const data=fixture();
+  data.entries.push({...entry(88,'2026-12-03',20),source:'paytm',sourceRef:'111111111111'});
+  const {context,page,errors}=await setup(data);
+  const txs=[paytmTx('222222222222',{category:'Subscriptions'}),
+    paytmTx('111111111111',{date:'2026-12-03',amount:20}),
+    paytmTx('333333333333',{date:'2026-11-01',amount:100}),
+    paytmTx('444444444444',{amount:75,kind:'transfer'}),
+    paytmTx('555555555555',{amount:40,kind:'received',direction:'credit'}),
+    paytmTx('666666666666',{amount:10,kind:'refund',direction:'credit'}),
+    paytmTx('777777777777',{amount:1,reviewReason:'Possible test payment'})];
+  try{
+    await choosePaytm(page,txs);
+    await page.waitForSelector('#paytmReviewDialog[open]');
+    assert.equal(await page.locator('[data-paytm-check]:checked').count(),1);
+    assert.equal(await page.locator('[data-paytm-check="1"]').isDisabled(),true);
+    assert.equal(await page.locator('[data-paytm-check="2"]').isChecked(),false);
+    assert.match(await page.locator('#paytmReviewSummary').innerText(),/2 received\/refund\/self-transfer/);
+    await page.check('[data-paytm-check="3"]');
+    await page.selectOption('[data-paytm-category="3"]','Gift');
+    await page.click('#paytmConfirmImport');
+    await page.waitForSelector('#paytmReviewDialog[open]',{state:'hidden'});
+    const saved=await getData(page);
+    assert.equal(saved.entries.length,data.entries.length+2);
+    assert.deepEqual(saved.entries.slice(0,data.entries.length),data.entries);
+    assert.equal(saved.salary,data.salary);
+    assert.deepEqual(saved.budgets,data.budgets);
+    assert.equal(saved.entries.at(-2).amount,99.25);
+    assert.equal(saved.entries.at(-2).category,'Subscriptions');
+    assert.equal(saved.entries.at(-1).category,'Gift');
+    assert.equal(saved.entries.at(-1).sourceRef,'444444444444');
+    assert.match(await page.locator('#paytmImportStatus').innerText(),/Added 2 Paytm expenses/);
+    await page.reload();
+    assert.equal((await getData(page)).entries.length,saved.entries.length);
+    await choosePaytm(page,txs);
+    await page.waitForSelector('#paytmReviewDialog[open]');
+    assert.equal(await page.locator('[data-paytm-check]:checked').count(),0);
+    assert.equal(await page.locator('[data-paytm-check]:disabled').count(),3);
+    assert.equal(await page.locator('#paytmConfirmImport').isDisabled(),true);
+    await page.click('#paytmCancelImport');
+    assert.deepEqual(await getData(page),saved);
+    assert.deepEqual(errors,[]);
+  }finally{await context.close();}
+});
+
+test('Paytm import rejects malformed packs atomically and cancellation keeps the original profile',async()=>{
+  const {context,page,errors}=await setup();
+  try{
+    const before=await getData(page);
+    for(const txs of [[paytmTx('123456789012',{direction:'credit'})],
+      [paytmTx('123456789012',{amount:-1})],
+      [paytmTx('123456789012',{date:'2026-11-31'})],
+      [paytmTx('123456789012'),paytmTx('123456789012')]]){
+      await choosePaytm(page,txs);
+      await page.waitForFunction(()=>document.getElementById('paytmImportStatus').textContent.includes('Could not import'));
+      assert.equal(await page.locator('#paytmReviewDialog').getAttribute('open'),null);
+      assert.deepEqual(await getData(page),before);
+    }
+    await choosePaytm(page,[paytmTx('123456789012')]);
+    await page.waitForSelector('#paytmReviewDialog[open]');
+    await page.click('#paytmClearSelection');
+    assert.equal(await page.locator('#paytmConfirmImport').isDisabled(),true);
+    await page.click('#paytmSelectMerchants');
+    assert.equal(await page.locator('[data-paytm-check]:checked').count(),1);
+    await page.click('#paytmCancelImport');
+    assert.deepEqual(await getData(page),before);
+    assert.deepEqual(errors,[]);
+  }finally{await context.close();}
+});
+
+test('Paytm review handles mobile, escaped labels, stale storage and profile switches without leaking entries',async()=>{
+  const {context,page,errors}=await setup(fixture(),{viewport:{width:320,height:740}});
+  try{
+    const before=await getData(page);
+    await choosePaytm(page,[paytmTx('123456789012',{description:'<img src=x onerror="window.injected=1">',category:'<script>alert(1)</script>'})]);
+    await page.waitForSelector('#paytmReviewDialog[open]');
+    assert.equal(await page.evaluate(()=>window.injected),undefined);
+    assert.equal(await page.locator('#paytmReviewList img,#paytmReviewList script').count(),0);
+    assert.equal(await page.$eval('#paytmReviewDialog',el=>el.scrollWidth<=el.clientWidth),true);
+    await page.screenshot({path:path.join(root,'test-results','paytm-review-mobile.png')});
+    await page.evaluate(k=>{
+      const saved=JSON.parse(localStorage.getItem(k));saved.updatedAt=987654;localStorage.setItem(k,JSON.stringify(saved));
+    },key);
+    await page.click('#paytmConfirmImport');
+    assert.equal(await page.locator('#paytmReviewDialog').getAttribute('open'),'');
+    assert.equal((await getData(page)).entries.length,before.entries.length);
+    assert.match(await page.locator('#paytmReviewError').innerText(),/Could not save/);
+    await page.evaluate(()=>enterDemoMode());
+    assert.equal(await page.locator('#paytmReviewDialog').getAttribute('open'),null);
+    assert.equal(await page.locator('#paytmReviewList').innerText(),'');
+    assert.equal(await page.locator('#paytmImportStatus').innerText(),'');
+    assert.deepEqual(errors,[]);
+  }finally{await context.close();}
+});
+
 test('legacy reproduction: split paise fail native validation and missing backup fields crash boot',async()=>{
   legacyMode=true;
   const {context,page}=await setup();

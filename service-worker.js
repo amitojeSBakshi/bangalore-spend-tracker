@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spend-tracker-v5-2026-11-24-insights';
+const CACHE_NAME = 'spend-tracker-v6-2026-12-12-paytm-import';
 const SHELL_FILES = [
   './',
   './index.html',

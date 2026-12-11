@@ -379,6 +379,19 @@
   #greetOverlay .gtime{font-family:"IBM Plex Mono",monospace; font-size:12px; color:#d1a355; letter-spacing:.05em; margin-bottom:14px;}
   #greetOverlay h2{font-family:"Fraunces",serif; font-size:28px; font-weight:600; margin:0 0 10px;}
   #greetOverlay p{font-size:13px; color:#c9b896; max-width:260px; margin:0 auto;}
+  .paytm-dialog{width:min(720px,calc(100% - 24px));max-height:90dvh;padding:20px;border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text);overflow:auto;}
+  .paytm-dialog::backdrop{background:rgba(0,0,0,.55);}
+  .paytm-dialog h2{margin:0 0 10px;}
+  .paytm-dialog p{line-height:1.55;}
+  .paytm-review-list{display:grid;gap:10px;margin:14px 0;}
+  .paytm-review-row{padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--panel2);min-width:0;}
+  .paytm-review-row label{display:flex;align-items:flex-start;gap:10px;margin:0;color:var(--text);font-size:14px;line-height:1.5;overflow-wrap:anywhere;}
+  .paytm-review-row input[type="checkbox"]{width:20px;height:20px;flex:0 0 20px;margin-top:2px;}
+  .paytm-review-row select{width:100%;margin-top:8px;}
+  .paytm-review-row small{display:block;color:var(--muted);line-height:1.5;margin-top:5px;overflow-wrap:anywhere;}
+  .paytm-review-row .paytm-warning{color:var(--warn);}
+  .paytm-dialog-actions{position:sticky;bottom:-20px;background:var(--panel);padding:12px 0;display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--border);}
+  #paytmImportStatus{line-height:1.5;overflow-wrap:anywhere;}
 </style>
 </head>
 <body>
@@ -661,15 +674,36 @@
         <button class="btn secondary small" id="exportCsvBtn">Export CSV</button>
         <button class="btn secondary small" id="importBtn">Import backup</button>
         <input type="file" id="importFile" accept="application/json" style="display:none;">
+        <button class="btn secondary small" id="paytmImportBtn">Import Paytm data</button>
+        <input type="file" id="paytmImportFile" accept=".json,application/json" hidden>
       </div>
+      <p class="saved-note" style="text-align:left;">Paytm import accepts a prepared transaction JSON file. Review categories and transfers before adding; your existing entries stay in place.</p>
+      <p id="paytmImportStatus" role="status" aria-live="polite"></p>
       <div class="saved-note" id="backupNudge" style="text-align:left; margin-top:10px;"></div>
     </div>
 
   </main>
 </div>
 
+<dialog id="paytmReviewDialog" class="paytm-dialog" aria-labelledby="paytmReviewTitle">
+  <h2 id="paytmReviewTitle">Review your Paytm import</h2>
+  <p id="paytmReviewSummary"></p>
+  <p class="saved-note" style="text-align:left;">Categories are suggestions. Merchant payments are selected by default. Transfers need your review; received money and self-transfers are excluded from expenses. Unselect any business tests or reimbursed purchases you do not want counted.</p>
+  <div class="btn-row">
+    <button type="button" class="btn secondary small" id="paytmSelectMerchants">Select merchant payments</button>
+    <button type="button" class="btn secondary small" id="paytmClearSelection">Clear selections</button>
+  </div>
+  <p id="paytmSelectionSummary" role="status" aria-live="polite"></p>
+  <div id="paytmReviewList" class="paytm-review-list"></div>
+  <p id="paytmReviewError" class="field-error" role="alert" hidden></p>
+  <div class="paytm-dialog-actions">
+    <button type="button" class="btn" id="paytmConfirmImport">Add selected expenses</button>
+    <button type="button" class="btn secondary" id="paytmCancelImport">Cancel</button>
+  </div>
+</dialog>
+
 <script>
-const APP_RELEASE = 'spend-tracker-v5-2026-11-24-insights';
+const APP_RELEASE = 'spend-tracker-v6-2026-12-12-paytm-import';
 if('serviceWorker' in navigator){
   const wasControlled = !!navigator.serviceWorker.controller;
   window.addEventListener('load', ()=>{
@@ -1079,6 +1113,8 @@ let undoEntry = null;
 let lastRepeatAt = -Infinity;
 
 function resetViewState(){
+  document.getElementById('paytmReviewDialog').close();
+  document.getElementById('paytmImportStatus').textContent = '';
   currentMonth = monthKey(todayStr());
   expandedCategory = null;
   overallGraphMode = 'monthly';
@@ -1967,6 +2003,105 @@ document.getElementById('importFile').addEventListener('change', (e)=>{
   reader.onerror = ()=>alert('Could not open this backup file. Please try again.');
   reader.readAsText(file);
   e.target.value = '';
+});
+
+// ---------- Paytm statement imports ----------
+// A prepared statement pack is merged into this profile; it is never a backup replacement.
+let paytmReview = null;
+const paytmDialog = document.getElementById('paytmReviewDialog');
+function validatePaytmPack(input){
+  if(input?.format!=='paytm-transaction-pack' || input.version!==1 || !Array.isArray(input.transactions) || !input.transactions.length || input.transactions.length>10000){
+    throw new Error('Choose a prepared Paytm transaction JSON file, not a PDF, Excel file, or tracker backup.');
+  }
+  const refs = new Set();
+  return input.transactions.map((tx,index)=>{
+    if(!tx || !isValidDate(tx.date) || !['payment','transfer','received','refund','self-transfer'].includes(tx.kind) || !['debit','credit'].includes(tx.direction)) throw new Error(`Transaction ${index+1} has invalid details.`);
+    const amount = Number(tx.amount), reference = String(tx.reference || '');
+    if(!['number','string'].includes(typeof tx.amount) || !Number.isFinite(amount) || amount<=0 || amount>1e12 || Math.abs(amount*100-Math.round(amount*100))>.001 || !/^\d{6,30}$/.test(reference) || refs.has(reference)) throw new Error(`Transaction ${index+1} has an invalid amount or duplicate/missing reference.`);
+    if((['payment','transfer'].includes(tx.kind) && tx.direction!=='debit') || (['received','refund'].includes(tx.kind) && tx.direction!=='credit')) throw new Error(`Transaction ${index+1} has an inconsistent payment direction.`);
+    refs.add(reference);
+    return {date:tx.date,amount:roundMoney(amount),reference,kind:tx.kind,direction:tx.direction,
+      note:String(tx.description || 'Paytm payment').slice(0,500),category:String(tx.category || 'Misc').trim().slice(0,80) || 'Misc',
+      originalTag:String(tx.originalTag || '').slice(0,100),reviewReason:String(tx.reviewReason || '').slice(0,300)};
+  });
+}
+function paytmAlreadyImported(tx,entries=state.entries){
+  return entries.some(e=>e.source==='paytm' && String(e.sourceRef)===tx.reference);
+}
+function paytmPossibleMatch(tx){
+  return state.entries.some(e=>e.date===tx.date && Math.round(e.amount*100)===Math.round(tx.amount*100) && !(e.source==='paytm' && e.sourceRef));
+}
+function updatePaytmSelection(){
+  const selected=[...document.querySelectorAll('[data-paytm-check]:checked')];
+  const cents=selected.reduce((sum,el)=>sum+Math.round(paytmReview.rows[Number(el.dataset.paytmCheck)].tx.amount*100),0);
+  document.getElementById('paytmSelectionSummary').textContent=`${selected.length} expenses selected · ${fmt(cents/100)}`;
+  document.getElementById('paytmConfirmImport').disabled=!selected.length;
+}
+function showPaytmReview(transactions){
+  const rows=transactions.filter(tx=>tx.direction==='debit' && ['payment','transfer'].includes(tx.kind)).map(tx=>({tx,duplicate:paytmAlreadyImported(tx),possible:paytmPossibleMatch(tx)}));
+  paytmReview={key:STORAGE_KEY,rows};
+  const dates=transactions.map(tx=>tx.date).sort();
+  const excluded=transactions.length-rows.length;
+  const duplicateCount=rows.filter(r=>r.duplicate).length;
+  document.getElementById('paytmReviewSummary').textContent=`${dates[0]} to ${dates.at(-1)} · ${rows.length} outgoing payments · ${excluded} received/refund/self-transfer records excluded · ${duplicateCount} already imported.`;
+  const categories=[...new Set([...CATEGORIES.map(c=>c.id),...transactions.map(tx=>tx.category),...state.entries.map(e=>e.category)])];
+  document.getElementById('paytmReviewList').innerHTML=rows.map(({tx,duplicate,possible},i)=>{
+    const selected=tx.kind==='payment' && !duplicate && !possible && !tx.reviewReason;
+    const warning=duplicate?'Already imported. This reference will be skipped.':possible?'Possible manual entry with the same date and amount. Check before selecting.':tx.reviewReason || (tx.kind==='transfer'?'Transfer to a person/account. Select only if this was an expense.':'');
+    return `<div class="paytm-review-row"><label for="paytmCheck${i}"><input type="checkbox" id="paytmCheck${i}" data-paytm-check="${i}" ${selected?'checked':''} ${duplicate?'disabled':''}><span><strong>${escapeHTML(fmt(tx.amount))}</strong> · ${escapeHTML(tx.note)}<small>${escapeHTML(tx.date)} · ${escapeHTML(tx.originalTag || tx.kind)} · Ref ${escapeHTML(tx.reference)}</small></span></label>${warning?`<small class="paytm-warning">${escapeHTML(warning)}</small>`:''}<select data-paytm-category="${i}" aria-label="Category for ${escapeHTML(tx.note)}" ${duplicate?'disabled':''}>${categories.map(category=>`<option value="${escapeHTML(category)}" ${category===tx.category?'selected':''}>${escapeHTML(category)}</option>`).join('')}</select></div>`;
+  }).join('');
+  document.getElementById('paytmReviewError').hidden=true;
+  updatePaytmSelection();
+  paytmDialog.showModal();
+}
+document.getElementById('paytmImportBtn').addEventListener('click',()=>{if(requireProfile()) document.getElementById('paytmImportFile').click();});
+document.getElementById('paytmImportFile').addEventListener('change',async event=>{
+  const file=event.target.files[0];event.target.value='';
+  if(!file || !requireProfile()) return;
+  const key=STORAGE_KEY;
+  const status=document.getElementById('paytmImportStatus');
+  try{
+    if(file.size>10*1024*1024) throw new Error('The prepared file must be smaller than 10 MB.');
+    const transactions=validatePaytmPack(JSON.parse(await file.text()));
+    if(!currentProfile || key!==STORAGE_KEY) throw new Error('Profile changed. Choose the file again.');
+    showPaytmReview(transactions);
+    status.textContent='';
+  }catch(error){status.textContent='Could not import Paytm data: '+error.message;}
+});
+document.getElementById('paytmReviewList').addEventListener('change',updatePaytmSelection);
+document.getElementById('paytmSelectMerchants').addEventListener('click',()=>{
+  document.querySelectorAll('[data-paytm-check]').forEach(el=>{
+    const row=paytmReview.rows[Number(el.dataset.paytmCheck)];
+    el.checked=!row.duplicate && !row.possible && !row.tx.reviewReason && row.tx.kind==='payment';
+  });updatePaytmSelection();
+});
+document.getElementById('paytmClearSelection').addEventListener('click',()=>{
+  document.querySelectorAll('[data-paytm-check]').forEach(el=>el.checked=false);updatePaytmSelection();
+});
+document.getElementById('paytmCancelImport').addEventListener('click',()=>paytmDialog.close());
+paytmDialog.addEventListener('close',()=>{paytmReview=null;document.getElementById('paytmReviewList').replaceChildren();});
+document.getElementById('paytmConfirmImport').addEventListener('click',()=>{
+  const error=document.getElementById('paytmReviewError');
+  error.hidden=true;
+  if(!paytmReview || !currentProfile || paytmReview.key!==STORAGE_KEY){error.textContent='Profile changed. Cancel and choose the file again.';error.hidden=false;return;}
+  let nextId=state.nextId;
+  const added=[];
+  for(const checkbox of document.querySelectorAll('[data-paytm-check]:checked')){
+    const i=Number(checkbox.dataset.paytmCheck),tx=paytmReview.rows[i].tx;
+    if(paytmAlreadyImported(tx)) continue;
+    const category=document.querySelector(`[data-paytm-category="${i}"]`).value;
+    added.push({id:nextId++,date:tx.date,amount:tx.amount,category,note:tx.note,tags:['Paytm'],source:'paytm',sourceRef:tx.reference,paytmTag:tx.originalTag,importedAt:Date.now()});
+  }
+  if(!added.length){error.textContent='No new expenses selected.';error.hidden=false;return;}
+  if(!saveState({...state,entries:[...state.entries,...added],nextId})){
+    error.textContent='Could not save. Your existing data is unchanged. '+storageError;error.hidden=false;return;
+  }
+  paytmDialog.close();
+  resetViewState();
+  currentMonth=state.entries.map(e=>monthKey(e.date)).sort().at(-1) || monthKey(todayStr());
+  bootApp();
+  document.querySelector('[data-tab="entries"]').click();
+  document.getElementById('paytmImportStatus').textContent=`Added ${added.length} Paytm expenses (${fmt(added.reduce((sum,e)=>sum+Math.round(e.amount*100),0)/100)}). Your previous entries were kept. Export a backup to keep a copy.`;
 });
 
 // ---------- Quick-add shortcuts ----------
